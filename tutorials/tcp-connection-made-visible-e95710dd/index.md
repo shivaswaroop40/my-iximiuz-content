@@ -221,6 +221,16 @@ Both ends are telling the truth. They disagree because the final `ACK` never cro
 each end only knows what reached it. That's how a "connection timeout" can look like nothing on one side
 and a live connection on the other.
 
+::image-box
+---
+:src: __static__/handshake-split-brain.png
+:alt: 'The final ACK is dropped: the client is ESTABLISHED while the server is still SYN-RECV.'
+:max-width: 600px
+---
+
+_The client counts the handshake as done. The server never saw the last packet._
+::
+
 ::simple-task
 ---
 :tasks: tasks
