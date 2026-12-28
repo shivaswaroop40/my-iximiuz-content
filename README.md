@@ -23,7 +23,7 @@ and `labctl content pull` refreshes it. See `AGENTS.md` for the pre-push checkli
 - [How Kubernetes CRDs Work: Designing a Validated API From Scratch](tutorials/open-a-kubernetes-zoo-9ad54ae8/index.md) (draft)
 - [How Kubernetes Operators Work: Building a Controller From Scratch](tutorials/build-a-kubernetes-operator-from-scratch-a6eecb2c/index.md) (draft)
 - [How AI Agents Run on Kubernetes: Solving a Zoo Mystery With kagent](tutorials/run-ai-agents-on-kubernetes-with-kagent-4b76ea2e/index.md)
-- [The TCP Connection, Made Visible: Debugging the Timeouts Your Dashboards Miss](tutorials/tcp-connection-made-visible-e95710dd/index.md) (draft)
+- [The TCP Connection, Made Visible: Debugging a Service That Stops Answering](tutorials/tcp-connection-made-visible-e95710dd/index.md) (draft)
 
 ## Challenges
 
@@ -54,7 +54,7 @@ Each tutorial ships its files to the playground, and the shipped files next to `
   `__static__/pet-api.txt` (the spec, unpacked as `~/pet-api.md`);
 - operator: `pet-operator/` (the Go project, the hand-written CRD and the bash controller);
 - kagent: `detective/` (Helm values, the Agent, the scripted model, `radio`) and `setup/` (the init script, the zoo and a mirrored local-path-provisioner manifest, unpacked in `/opt/zoo-setup`);
-- tcp: `orders/` (the service the learner diagnoses at the end, unpacked in `~/orders`).
+- tcp: `orders/` (the broken service the whole tutorial investigates, unpacked in `~/orders`).
 
 `dev/push.py` packs each folder into `__static__/<folder>.tar.gz`, which the `startupFiles` in the
 front matter unpack into the learner's home directory. The tutorial's `.labctlignore` keeps the raw folders out
