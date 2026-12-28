@@ -1,13 +1,12 @@
 ---
 kind: tutorial
 
-title: "The TCP Connection, Made Visible: The SYN Queue, Teardown, and What Kubernetes Hides"
+title: "The TCP Connection, Made Visible: Debugging a Service That Stops Answering"
 
 description: |
-  Behind every Pod, Service, and ingress hop is a plain TCP connection with a state you can watch.
-  Drop to a VM and observe the half-open SYN-RECV request socket, the teardown states that page you
-  in production (CLOSE-WAIT, TIME-WAIT), and the same state machine across a Kubernetes NAT hop,
-  all with ss, nstat, and conntrack.
+  A service times out. The process is up, the CPU is idle, and the log has no errors: the requests just
+  stop. Follow the incident down to the TCP layer with ss and nstat, through a full accept queue,
+  hundreds of CLOSE-WAIT sockets, and a file descriptor limit, to the one missing close() behind all of it.
 
 categories:
   - networking
@@ -20,76 +19,209 @@ tagz:
   - ss
 
 createdAt: 2026-12-27
-updatedAt: 2026-12-27
+updatedAt: 2026-12-28
 
 cover: __static__/two-queues.png
 
 playground:
   name: ubuntu-24-04
+  startupFiles:
+  - path: /home/laborant/orders
+    source: __static__/orders.tar.gz
+    extract: true
+    owner: laborant
+  - path: /etc/default/code-server
+    content: |
+      CODE_SERVER_PATH=/home/laborant/orders
+    owner: root
+    mode: "644"
 
 tasks:
-  verify_syn_recv:
+  init_orders:
+    init: true
+    user: root
+    timeout_seconds: 120
     run: |
       set -euo pipefail
-      if [ -z "$(ss -Htan state syn-recv 'sport = :8080')" ]; then
-        echo "No socket is sitting in SYN-RECV on port 8080 yet."
-        exit 1
-      fi
-    hintcheck: |
-      if ss -Htln 'sport = :8080' | grep -q .; then
-        if [ "$(sysctl -n net.ipv4.tcp_synack_retries)" -lt 10 ]; then
-          echo "The listener is up. Raise the SYN-ACK retries first (sudo sysctl -w net.ipv4.tcp_synack_retries=10), or the kernel drops the half-open connection after about a minute."
-        else
-          echo "The listener is up. Add the nft rule that drops the client's ACK, connect once, and re-run the ss command. If it has been more than ten minutes, the kernel gave up: connect again."
-        fi
-      else
-        echo "Start the listener first: nc -l 127.0.0.1 8080 &"
-      fi
-      exit 0
+      install -d -m 755 /usr/local/lib/orders
+      cat > /usr/local/lib/orders/clients.py <<'PY'
+      #!/usr/bin/env python3
+      # The traffic in front of orders: a load balancer's TCP health check, and users asking for /.
+      import socket
+      import threading
+      import time
 
-  verify_close_wait:
+
+      def health_check():
+          # Opens a connection and closes it again: "is anything listening?"
+          while True:
+              try:
+                  s = socket.create_connection(("127.0.0.1", 8000), timeout=1)
+                  s.close()
+              except OSError:
+                  pass
+              time.sleep(0.25)
+
+
+      def user():
+          while True:
+              try:
+                  s = socket.create_connection(("127.0.0.1", 8000), timeout=3)
+                  s.settimeout(3)
+                  s.sendall(b"GET / HTTP/1.0\r\n\r\n")
+                  if not s.recv(4096):
+                      print("GET /: connection closed without a reply", flush=True)
+                  s.close()
+              except OSError as e:
+                  print(f"GET /: {e}", flush=True)
+              time.sleep(1)
+
+
+      threading.Thread(target=health_check, daemon=True).start()
+      user()
+      PY
+      chmod 644 /usr/local/lib/orders/clients.py
+      cat > /etc/systemd/system/orders.service <<'UNIT'
+      [Unit]
+      Description=orders API
+      After=network.target
+
+      [Service]
+      User=laborant
+      WorkingDirectory=/home/laborant/orders
+      ExecStart=/usr/bin/python3 -u /home/laborant/orders/server.py
+      Restart=always
+      LimitNOFILE=256
+
+      [Install]
+      WantedBy=multi-user.target
+      UNIT
+      cat > /etc/systemd/system/orders-clients.service <<'UNIT'
+      [Unit]
+      Description=Traffic in front of orders: health checks and users
+      After=orders.service
+
+      [Service]
+      User=laborant
+      ExecStart=/usr/bin/python3 -u /usr/local/lib/orders/clients.py
+      Restart=always
+
+      [Install]
+      WantedBy=multi-user.target
+      UNIT
+      systemctl daemon-reload
+      systemctl enable --now orders orders-clients
+
+  verify_orders_fixed:
+    user: laborant
+    timeout_seconds: 30
     run: |
       set -euo pipefail
-      if [ -z "$(ss -Htan state close-wait 'sport = :9090')" ]; then
-        echo "No socket is in CLOSE-WAIT on port 9090 yet."
+      pid=$(systemctl show -p MainPID --value orders)
+      if [ "$pid" = 0 ] || ! systemctl is-active -q orders-clients; then
+        echo "orders or orders-clients is not running."
         exit 1
       fi
+      up=$(ps -o etimes= -p "$pid" | tr -d ' ')
+      if [ "$up" -lt 30 ]; then
+        echo "orders started ${up}s ago. It needs 30 seconds under traffic before this check means anything."
+        exit 1
+      fi
+      leaked=$(ss -Htan state close-wait 'sport = :8000' | wc -l)
+      if [ "$leaked" -gt 5 ]; then
+        echo "$leaked connections to orders are sitting in CLOSE-WAIT."
+        exit 1
+      fi
+      curl -fsS -m 3 localhost:8000/ >/dev/null
     hintcheck: |
-      echo "Start the server that accepts but never closes, then run the client that half-closes with shutdown(SHUT_WR). The server side lands in CLOSE-WAIT."
+      if ! systemctl is-active -q orders || ! systemctl is-active -q orders-clients; then
+        echo "orders or its traffic isn't running. Start both: sudo systemctl start orders orders-clients"
+      else
+        leaked=$(ss -Htan state close-wait 'sport = :8000' | wc -l)
+        if [ "$leaked" -gt 5 ]; then
+          echo "$leaked connections to orders are in CLOSE-WAIT. A restart clears them for a minute, then they come back. Find the code path that skips close()."
+        else
+          echo "No leak right now. If you just restarted orders, wait 30 seconds and check again."
+        fi
+      fi
       exit 0
 ---
 
-A service in your cluster starts timing out. Not all the time, and not for everyone. The dashboards are
-green: CPU is low, memory is fine, the pods are `Running`, and the readiness probes pass. The logs show
-requests that never arrive. You restart the deployment and it helps for an hour, then the timeouts
-come back.
+The `orders` service on this machine has stopped answering, and you're the one who got paged.
 
-Kubernetes has a lot of layers between a client and a process. A Service, a `kube-proxy` rule, an ingress
-controller, a sidecar. Each one is useful, and each one is one more place you can't see into. But
-underneath all of them, every request still rides a plain TCP connection, and that connection is in a
-state the kernel will tell you about if you ask. Most of us never ask. We stay at `kubectl logs` and the
-Grafana board, and when those look fine we are out of ideas.
+The odd part is how healthy it looks. The process is up. It's using no CPU. Its log has no errors in it:
+the requests stop arriving. Restarting it fixes everything, for about a minute.
 
-This tutorial is about asking. We will not write a server or memorize the RFCs. We will take one
-connection, watch it move through the states the kernel keeps for it, and learn to read those states with
-`ss`, `nstat`, and `conntrack`. The two failures we reproduce, a stuck handshake and a connection nobody
-closed, are the ones that produce exactly the symptom above.
-
-The plan:
-
-1. See the two queues the kernel keeps behind a single listening socket.
-2. Freeze a connection half-open and read the request socket the kernel holds for it.
-3. Watch a connection move through the states it dies in, and find the ones that pile up in production.
-4. Follow the same state machine across a Kubernetes NAT hop, where `ss` on each end disagrees.
+The usual tools run out of things to say in an incident like this. Underneath every HTTP
+request there's a TCP connection, and the kernel keeps track of each one: what state it's in, how many
+bytes are waiting in it, which process owns it. It shows you all of that if you ask. In this tutorial
+we ask, with `ss` and `nstat`, and follow this one incident down to the line of code behind it.
 
 ::remark-box
-💡 This tutorial is a companion to [How Servers Work: A Hands-On Introduction to TCP Sockets](/tutorials/how-servers-work-tcp-sockets). That one builds a server and shows the accept queue filling up. This one picks up where the handshake begins and follows the connection to its grave.
+💡 This tutorial is a companion to [How Servers Work: A Hands-On Introduction to TCP Sockets](/tutorials/how-servers-work-tcp-sockets). That one builds a server from the socket calls up. This one assumes you know roughly what `listen()` and `accept()` do and spends its time on what the kernel shows you when they go wrong.
 ::
 
 
-## Two queues behind one socket
+## Something is wrong with orders
 
-When a program calls `listen()`, it is easy to picture one queue of waiting connections. There are two.
+The playground started two services when it booted. `orders` is a small HTTP API on port 8000, and its
+code is open in the IDE. `orders-clients` is the traffic in front of it: a user asking for `/` about once a
+second, and a load balancer's TCP health check four times a second. Ask `orders` for something yourself:
+
+```bash
+curl -m 5 localhost:8000
+```
+
+```text
+curl: (28) Connection timed out after 5002 milliseconds
+```
+
+If it answers, the playground started a moment ago. Give it a minute and try again.
+
+Check the process first, the way you would on any host:
+
+```bash
+systemctl status orders --no-pager
+```
+
+```text
+● orders.service - orders API
+     Loaded: loaded (/etc/systemd/system/orders.service; enabled; preset: enabled)
+     Active: active (running) since Mon 2026-12-28 09:34:59 UTC; 1min 47s ago
+   Main PID: 1021 (python3)
+      Tasks: 1 (limit: 12016)
+     Memory: 10.7M (peak: 11.3M)
+        CPU: 266ms
+     CGroup: /system.slice/orders.service
+             └─1021 /usr/bin/python3 -u /home/laborant/orders/server.py
+```
+
+It's running. It has used a quarter of a second of CPU in almost two minutes, and it has one thread, the
+main one, so no request is stuck halfway through either. Now the logs, from both ends:
+
+```bash
+sudo journalctl -u orders -n 3 --no-pager
+sudo journalctl -u orders-clients -n 3 --no-pager
+```
+
+```text
+Dec 28 09:35:59 ubuntu-01 python3[1021]: 200 GET / from 127.0.0.1:54908
+Dec 28 09:36:00 ubuntu-01 python3[1021]: 200 GET / from 127.0.0.1:54944
+Dec 28 09:36:01 ubuntu-01 python3[1021]: 200 GET / from 127.0.0.1:54980
+Dec 28 09:36:37 ubuntu-01 python3[1022]: GET /: timed out
+Dec 28 09:36:41 ubuntu-01 python3[1022]: GET /: timed out
+Dec 28 09:36:45 ubuntu-01 python3[1022]: GET /: timed out
+```
+
+The last request `orders` served was at 09:36:01. The user has been timing out ever since, and `orders`
+hasn't logged a thing. As far as the application knows, nobody has asked it anything for 45 seconds.
+
+So did the requests reach it at all?
+
+
+## Where the requests went
+
+When a program calls `listen()`, it's easy to picture one queue of waiting connections. There are two.
 
 ::image-box
 ---
@@ -102,181 +234,71 @@ _A connection is born in the SYN queue and grows up into the accept queue._
 ::
 
 The **SYN queue** holds half-open connections. A client's `SYN` has arrived, the kernel has replied with a
-`SYN-ACK`, and it is now waiting for the client's final `ACK`. Each entry here is not a full socket. It is
-a lightweight **request socket**, a small kernel object that holds just enough to finish the handshake: the
-sequence numbers, the peer's address, and the IP options for the connection. Its state is `SYN-RECV`.
+`SYN-ACK`, and it's waiting for the client's final `ACK`.
 
-The **accept queue** holds connections whose handshake is done. These are full sockets in the
-`ESTABLISHED` state, waiting for the program to call `accept()` and start using them.
+The **accept queue** holds connections whose handshake is done. These are full sockets in `ESTABLISHED`,
+waiting for the program to call `accept()` and take them.
 
-One connection moves through both:
-
-1. The client's `SYN` arrives. The kernel builds a request socket, puts it in the SYN queue, sends the
-   `SYN-ACK`, and the connection is `SYN-RECV`.
-2. The client's `ACK` arrives. The kernel promotes the request socket to a full socket, moves it from the
-   SYN queue to the accept queue, and the connection is `ESTABLISHED`.
-3. The program calls `accept()` and takes the connection off the queue.
-
-The companion tutorial shows what happens when the accept queue fills up. Here we are going to stop the
-connection one step earlier, in the SYN queue, and look at the request socket while it waits.
-
-::details-box
----
-:summary: Counting accept-queue overflows with nstat
----
-
-When the accept queue is full, the kernel drops the handshake and bumps a counter. `nstat` shows it. Reset
-its history, start a listener with a backlog of 1 that never calls `accept()`, and connect five clients:
+The kernel does the whole handshake on its own. The application isn't involved until it calls `accept()`.
+`ss -tln` shows listening sockets, and on a listening socket the two queue columns mean something
+different from usual:
 
 ```bash
-nstat -n
-python3 -c 'import socket, time
-s = socket.socket(); s.bind(("127.0.0.1", 7070)); s.listen(1); time.sleep(600)' &
-for i in 1 2 3 4 5; do python3 -c 'import socket, time
-s = socket.socket(); s.settimeout(30); s.connect(("127.0.0.1", 7070)); time.sleep(600)' & done
-```
-
-A few seconds later:
-
-```bash
-ss -tan '( sport = :7070 )'
-nstat TcpExtListenOverflows TcpExtListenDrops
+ss -tln 'sport = :8000'
 ```
 
 ```text
-State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process
-LISTEN 2      1          127.0.0.1:7070      0.0.0.0:*
-ESTAB  0      0          127.0.0.1:7070    127.0.0.1:34890
-ESTAB  0      0          127.0.0.1:7070    127.0.0.1:34878
+State  Recv-Q Send-Q Local Address:Port Peer Address:PortProcess
+LISTEN 17     16           0.0.0.0:8000      0.0.0.0:*
+```
 
+`Send-Q` is the backlog `orders` asked for with `listen(16)`. `Recv-Q` is how many finished connections are
+waiting for `accept()`. Linux lets one more in than the backlog says, so 17 out of 16 means the queue is
+full. Once it's full, the kernel drops every new `SYN`. The client never hears why. It resends the `SYN`,
+waits longer each time, and eventually gives up, which is the `Connection timed out` you got from `curl`.
+
+Every `SYN` dropped this way gets counted. Read the counter twice, five seconds apart:
+
+```bash
+nstat -az TcpExtListenOverflows; sleep 5; nstat -az TcpExtListenOverflows
+```
+
+```text
 #kernel
-TcpExtListenOverflows           9                  0.0
-TcpExtListenDrops               9                  0.0
+TcpExtListenOverflows           58                 0.0
+#kernel
+TcpExtListenOverflows           65                 0.0
 ```
 
-On a `LISTEN` line, `Recv-Q` is how many connections wait in the accept queue and `Send-Q` is the backlog.
-Two connections made it in. The other three clients keep resending their `SYN`, and every one the kernel
-drops counts as an overflow. On a production host, a `ListenOverflows` number that keeps growing means the
+Seven more in five seconds. On a real host, this counter going up is the clearest sign that an
 application isn't calling `accept()` fast enough.
-::
+
+The requests did arrive, then. The kernel took them as far as it could and is holding them for an
+application that has stopped picking them up. The log is quiet because `orders` has never seen these
+connections.
 
 
-## Catch a connection half-open
+## Slow, or stuck?
 
-A real handshake finishes in microseconds, so you cannot run `ss` fast enough to catch a connection in
-`SYN-RECV`. We have to hold it there. The way to do that is to let the client's final `ACK` leave and make
-sure the server never sees it. Then the server stays in `SYN-RECV`, resending its `SYN-ACK`, while the
-client already believes the connection is up.
-
-Add a firewall rule that drops the pure `ACK` going to port 8080:
-
-```bash
-sudo nft add table inet synlab
-sudo nft add chain inet synlab out '{ type filter hook output priority 0; policy accept; }'
-sudo nft add rule inet synlab out 'tcp dport 8080 tcp flags & (fin|syn|rst|ack) == ack drop'
-```
-
-The rule matches a segment whose only flag is `ACK`, so the opening `SYN` passes and the handshake begins,
-but the final `ACK` that would complete it is dropped on the way out.
-
-The server won't wait forever for that `ACK`. It resends its `SYN-ACK` with a doubling timeout (1s, 2s,
-4s, ...), and after `net.ipv4.tcp_synack_retries` resends it drops the request socket. The default is 5,
-which on this VM means the half-open connection is gone about a minute after you connect. Give yourself
-more time:
+The usual reason for a full accept queue is a server that can't keep up. That doesn't fit: `orders` is
+idle. Something else is keeping it from calling `accept()`. Count every connection on port 8000 by state:
 
 ```bash
-sudo sysctl -w net.ipv4.tcp_synack_retries=10
-```
-
-With 10 retries the connection stays half-open for about ten minutes.
-
-Now start a listener and connect to it once. The client sends its `SYN`, gets the `SYN-ACK`, and sends the
-`ACK` that goes nowhere:
-
-```bash
-nc -l 127.0.0.1 8080 &
-python3 -c 'import socket, time
-s = socket.socket(); s.connect(("127.0.0.1", 8080)); print("client: connected"); time.sleep(600)' &
-```
-
-Look at the two ends of this connection:
-
-```bash
-ss -tano '( sport = :8080 or dport = :8080 )'
+ss -tan '( sport = :8000 or dport = :8000 )' | awk 'NR>1 {print $1}' | sort | uniq -c | sort -rn
 ```
 
 ```text
-State    Recv-Q Send-Q Local Address:Port  Peer Address:Port Process
-LISTEN   0      1          127.0.0.1:8080       0.0.0.0:*
-ESTAB    0      0          127.0.0.1:33314    127.0.0.1:8080
-SYN-RECV 0      0          127.0.0.1:8080     127.0.0.1:33314 timer:(on,31sec,5)
+    268 CLOSE-WAIT
+     62 FIN-WAIT-2
+     16 TIME-WAIT
+      2 SYN-SENT
+      2 ESTAB
+      1 LISTEN
 ```
 
-Read the two lines that matter. The server side is `SYN-RECV`: the request socket, still in the SYN queue.
-Its timer says the kernel has resent the `SYN-ACK` five times and will try again in 31 seconds. I took this
-about half a minute after connecting. Run `ss` again and watch the count go up. The client side is
-`ESTAB`: it sent its `ACK`, so as far as it knows the connection is open.
-
-Both ends are telling the truth. They disagree because the final `ACK` never crossed between them, and
-each end only knows what reached it. That's how a "connection timeout" can look like nothing on one side
-and a live connection on the other.
-
-::image-box
----
-:src: __static__/handshake-split-brain.png
-:alt: 'The final ACK is dropped: the client is ESTABLISHED while the server is still SYN-RECV.'
-:max-width: 600px
----
-
-_The client counts the handshake as done. The server never saw the last packet._
-::
-
-::simple-task
----
-:tasks: tasks
-:name: verify_syn_recv
----
-#active
-Waiting for a connection to sit in `SYN-RECV` on port 8080…
-
-#completed
-A connection is frozen half-open in the SYN queue.
-::
-
-::details-box
----
-:summary: The request socket is where a real kernel bug once lived
----
-
-The request socket you froze is a real kernel object. It carries the IP options
-for the pending connection, and the kernel has to decide which child socket owns that memory when the
-handshake completes.
-
-In December 2026, Hyunwoo Kim wrote up a bug that lived in exactly this phase. When the final `ACK`
-arrives, the kernel moves the request socket's IPv4 options (here, a Record Route option) to the new child
-socket and clears the request's pointer. If two CPUs process the same request at once, both can read the
-pointer before it is cleared, and two child sockets end up sharing one options object. When one child frees
-it, the other still points at freed memory: a use-after-free. Kim chains it with other bugs into
-pre-authentication remote code execution against a plain TCP listener. The write-up is
-[THE TCP RCE](https://v4bel.github.io/linux/2026/12/24/the-tcp-rce.html).
-
-You don't need any of that to read TCP state. I mention it because the `SYN-RECV` line on your screen is a
-real structure with real ownership rules. The place you go to debug a timeout is also where kernel
-correctness and security live.
-::
-
-When you are done, remove the rule and put the retry count back to its default:
-
-```bash
-sudo nft delete table inet synlab
-sudo sysctl -w net.ipv4.tcp_synack_retries=5
-```
-
-
-## The states a connection dies in
-
-Opening a connection is three packets. Closing one is four, and each side passes through its own states on
-the way down. The states a connection gets stuck in are the ones that fill a production host.
+A service with nothing to do is holding 268 connections in `CLOSE-WAIT`. To see why that's bad, look at
+how a connection closes. Opening one takes three packets. Closing one takes four, and each side passes
+through its own states on the way down.
 
 ::image-box
 ---
@@ -288,171 +310,189 @@ the way down. The states a connection gets stuck in are the ones that fill a pro
 _The side that closes first ends in TIME-WAIT. The side that is slow to close sits in CLOSE-WAIT._
 ::
 
-Two of these states are the ones that page you:
+`CLOSE-WAIT` is where a socket waits after the other side has sent its `FIN`, until the application calls
+`close()`. Without that call, the teardown can't finish. So 268 `CLOSE-WAIT` sockets mean 268 times a
+client hung up and `orders` never closed its end. The `FIN-WAIT-2` sockets are the other half of the same
+connections: the clients' ends, waiting for a `FIN` that isn't coming. The kernel gives up on those after
+a minute, which is why there are fewer of them.
 
-- **CLOSE-WAIT** is the peer's state after it received a `FIN` but its application has not called `close()`
-  yet. The kernel cannot finish the teardown on its own. A pile of `CLOSE-WAIT` sockets is almost always an
-  application that leaks connections: it stopped reading, but it never closed.
-- **TIME-WAIT** is where the active closer ends up once the exchange is done. Linux holds it for 60
-  seconds so that late packets from the old connection can't be mistaken for a new one. Harmless for one
-  connection. At high connection churn, thousands of them stack up and exhaust local ports.
-
-Let's make a `CLOSE-WAIT` on purpose. Start a server that accepts one connection and then does nothing
-with it, never reading and never closing:
+Add `-p` to see who owns the stuck ones:
 
 ```bash
-python3 -c 'import socket, time
-s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind(("127.0.0.1", 9090)); s.listen(1)
-conn, _ = s.accept(); time.sleep(600)' &
-```
-
-Then connect, send a little data, and half-close the sending side. A half-close sends a `FIN` without
-tearing the whole socket down:
-
-```bash
-python3 -c 'import socket, time
-s = socket.socket(); s.connect(("127.0.0.1", 9090))
-s.sendall(b"hi"); s.shutdown(socket.SHUT_WR); time.sleep(600)' &
-```
-
-Look at both ends:
-
-```bash
-ss -tan '( sport = :9090 or dport = :9090 )'
+ss -tanp state close-wait 'sport = :8000' | head -3
 ```
 
 ```text
-State      Recv-Q Send-Q Local Address:Port  Peer Address:Port Process
-LISTEN     0      1          127.0.0.1:9090       0.0.0.0:*
-FIN-WAIT-2 0      0          127.0.0.1:34536    127.0.0.1:9090
-CLOSE-WAIT 3      0          127.0.0.1:9090     127.0.0.1:34536
+Recv-Q Send-Q Local Address:Port Peer Address:Port Process
+0      0          127.0.0.1:8000    127.0.0.1:46856 users:(("python3",pid=1021,fd=134))
+0      0          127.0.0.1:8000    127.0.0.1:47070 users:(("python3",pid=1021,fd=151))
 ```
 
-The client is in `FIN-WAIT-2`: it sent its `FIN` and the server acknowledged it, so the client is waiting
-for the server's `FIN` that will never come. The server is in `CLOSE-WAIT`, and its `Recv-Q` holds three
-bytes: the two bytes of `hi` plus one for the `FIN`. The kernel received all of it. The application did
-call `accept()`, but it never read from the connection and never called `close()` on it, so the connection
-is stuck, and it will stay stuck for as long as that process runs.
+`orders` (pid 1021), through file descriptors 134 and 151.
 
-A connection leak looks exactly like this. On a real host you would see not one `CLOSE-WAIT` but thousands,
-all against the same service, and the fix is never in the kernel. Somewhere in the application, a
-`close()` is missing.
 
-::simple-task
+## Out of descriptors
+
+Every open socket costs its process a file descriptor, and a process can only have so many. Count the
+ones `orders` has and look up its limit:
+
+```bash
+pid=$(systemctl show -p MainPID --value orders)
+ls /proc/$pid/fd | wc -l
+grep 'open files' /proc/$pid/limits
+```
+
+```text
+256
+Max open files            256                  256                  files
+```
+
+Put it together. To accept a connection, a process needs a new file descriptor to put it in.
+`orders` has none left, so `accept()` fails. Its accept loop catches the error and tries again a moment
+later, forever, without logging anything. The queue behind it fills, and the kernel drops new `SYN`s. The
+timeouts, the quiet log and the idle process all come from one cause.
+
+Now do what whoever got paged before you did, and restart it:
+
+```bash
+sudo systemctl restart orders
+curl -m 5 localhost:8000
+```
+
+```text
+{"open_orders": 42}
+```
+
+It answers. Watch the `CLOSE-WAIT` count for half a minute:
+
+```bash
+for i in 1 2 3 4 5 6; do
+  sleep 5
+  echo "$(date +%T)  $(ss -Htan state close-wait 'sport = :8000' | wc -l) in CLOSE-WAIT"
+done
+```
+
+```text
+09:37:09  17 in CLOSE-WAIT
+09:37:14  37 in CLOSE-WAIT
+09:37:19  57 in CLOSE-WAIT
+09:37:24  77 in CLOSE-WAIT
+09:37:29  97 in CLOSE-WAIT
+09:37:34  117 in CLOSE-WAIT
+```
+
+Twenty every five seconds, four a second. At that rate 256 descriptors last about a minute, and then
+you're back where you started. A restart closes every leaked socket at once, which is why it "fixes"
+the incident and why the fix never lasts. In production, with a higher limit and a slower leak, that
+minute turns into an hour or a day.
+
+
+## Find the leak
+
+Something connects four times a second and hangs up, and `orders` never closes its end. You've already
+met the client that does that.
+
+Your job: find the code path in `~/orders/server.py` that skips `close()`, and fix it so `orders` stays
+fixed. A restart alone won't pass the check below. It waits until `orders` has run for 30 seconds under
+traffic, and then counts `CLOSE-WAIT` sockets.
+
+::hint-box
 ---
-:tasks: tasks
-:name: verify_close_wait
+:summary: Hint 1: which client
 ---
-#active
-Waiting for a socket to sit in `CLOSE-WAIT` on port 9090…
-
-#completed
-A connection is stuck in CLOSE-WAIT, waiting for a `close()` that never comes.
+The health check. It opens a connection and closes it straight away without sending anything: all it
+wants to know is whether something is listening. On the server side, `recv()` on that connection returns
+empty bytes, which is how a socket tells you the other side has hung up.
 ::
 
 ::hint-box
 ---
-:summary: Counting states on a busy host
+:summary: Hint 2: where the close() goes missing
 ---
-To see how a real host looks, summarize every connection by state at once:
+In `handle()`, the `if not request:` branch returns early. It skips both `conn.close()` and
+`del open_conns[addr]`, so the socket stays open and stays referenced. Put the cleanup where every path
+runs it:
 
-```bash
-ss -tan | awk 'NR>1 {print $1}' | sort | uniq -c | sort -rn
+```python
+def handle(conn, addr):
+    open_conns[addr] = conn
+    try:
+        request = conn.recv(4096)
+        if not request:
+            # The client hung up without asking for anything. Nothing to answer.
+            return
+        # ... build and send the response as before ...
+    finally:
+        conn.close()
+        del open_conns[addr]
 ```
 
-A healthy host is mostly `ESTAB` with a handful of `TIME-WAIT`. A growing `CLOSE-WAIT` count points at an
-application that leaks connections. A huge `TIME-WAIT` count points at very high connection churn, often a
-client that opens a new connection per request instead of reusing one.
+Then `sudo systemctl restart orders`. Raising `LimitNOFILE` instead only buys time.
 ::
 
+::simple-task
+---
+:tasks: tasks
+:name: verify_orders_fixed
+---
+#active
+Waiting for `orders` to run for 30 seconds under traffic without leaking connections…
 
-## The same machine, one NAT hop away
+#completed
+`orders` stays up under traffic, and nothing piles up in CLOSE-WAIT.
+::
 
-Everything so far happened on one host with loopback. In Kubernetes the two ends are usually on different
-nodes, and there is a translation step in the middle. The state machine does not change. The addresses do.
+Once it passes, run the state count from earlier again:
+
+```bash
+ss -tan '( sport = :8000 or dport = :8000 )' | awk 'NR>1 {print $1}' | sort | uniq -c | sort -rn
+```
+
+```text
+    345 TIME-WAIT
+      1 LISTEN
+```
+
+No `CLOSE-WAIT`, and `ls /proc/$pid/fd | wc -l` (with the new pid) drops to 4. The 345 `TIME-WAIT` sockets
+are what healthy short connections leave behind. Now that `orders` closes its end, every teardown
+finishes, and whichever side closed first waits 60 seconds in `TIME-WAIT` in case a late packet from the
+old connection turns up. At five connections a second that's harmless. At thousands a second they use up local ports, and the fix there is a client that reuses its
+connections.
+
+
+## The other place a connection can break
+
+Everything in this incident happened after the handshake. A handshake can also stall halfway: the
+client's final `ACK` leaves but never reaches the server, lost to a congested link or a firewall rule that
+only lets traffic through one way. Then the two ends disagree about whether a connection exists.
 
 ::image-box
 ---
-:src: __static__/k8s-hop.png
-:alt: 'A client pod reaches a backend pod through a kube-proxy conntrack DNAT hop.'
-:max-width: 720px
+:src: __static__/handshake-split-brain.png
+:alt: 'The final ACK is dropped: the client is ESTABLISHED while the server is still SYN-RECV.'
+:max-width: 600px
 ---
 
-_The handshake is the same. kube-proxy and conntrack rewrite the addresses in the middle._
+_The client counts the handshake as done. The server never saw the last packet._
 ::
 
-To see it, I ran an nginx pod behind a Service on a small cluster and opened one connection to the Service
-from a client pod on another node. The Service's ClusterIP was `10.97.177.43:80`. No process listens on that
-address anywhere. `kube-proxy` has programmed NAT rules on every node, so the first packet's destination is
-rewritten to a real backend pod, here `10.244.2.3:80`, and the kernel's `conntrack` table remembers that
-translation for every packet after it, replies included. The handshake and the states are the ones you
-already know. Only the addresses get translated.
+The client is in `ESTABLISHED` and starts sending. The server is in `SYN-RECV`, still in the SYN queue,
+resending its `SYN-ACK` with a doubling timeout. After `net.ipv4.tcp_synack_retries` tries (5 by
+default, about a minute) it gives up. If `ss -tan state syn-recv` ever shows a pile of these, look at the
+path between the two machines, not at the application.
 
-So `ss` on the two ends shows different peers for what is logically one connection. Inside the
-client pod, the peer is the ClusterIP:
-
-```text
-State Recv-Q Send-Q Local Address:Port  Peer Address:Port Process
-ESTAB 0      0         10.244.1.5:35573 10.97.177.43:80
-```
-
-Inside the backend pod, the peer is the client pod, and the ClusterIP appears nowhere, because by the time
-the packet arrived its destination had already been rewritten:
-
-```text
-State Recv-Q Send-Q Local Address:Port Peer Address:Port Process
-ESTAB 0      0         10.244.2.3:80     10.244.1.5:35573
-```
-
-The place that remembers the translation is `conntrack`, on the client's node (install it with
-`sudo apt-get install conntrack` if the node doesn't have it):
-
-```bash
-sudo conntrack -L -p tcp -d 10.97.177.43 --dport 80 --state ESTABLISHED
-```
-
-```text
-tcp      6 86383 ESTABLISHED src=10.244.1.5 dst=10.97.177.43 sport=35573 dport=80 src=10.244.2.3 dst=10.244.1.5 sport=80 dport=35573 [ASSURED] mark=0 use=1
-conntrack v1.4.8 (conntrack-tools): 1 flow entries have been shown.
-```
-
-Read the two halves. The first is what the client sent: to `10.97.177.43:80`. The second is what the kernel
-expects back after translation: from the backend pod on `10.244.2.3:80`. One connection, two views, joined by
-a `conntrack` entry. When a Service connection behaves strangely, this table is where the truth is, and
-`ESTABLISHED` here is the same `ESTABLISHED` you read with `ss`.
-
-::remark-box
-💡 The `conntrack` entry has its own idle timeout: the third column, `86383`, is the seconds it has left.
-On this cluster `kube-proxy` set the timeout for established connections to 24 hours
-(`net.netfilter.nf_conntrack_tcp_timeout_established = 86400`). A long-lived but silent connection, a
-database pool that sits idle longer than that, can have its NAT entry expire out from under it, and then the
-next packet is dropped.
-That failure also shows up only at this layer, never in `kubectl logs`.
-::
-
-
-## Why read TCP state at all
-
-The symptom we started with, an intermittent timeout with green dashboards, never shows a cause at the
-layer most people look. The accept queue overflowed, or the app leaked `CLOSE-WAIT` sockets, or the
-`conntrack` entry expired. All three are one `ss`, `nstat`, or `conntrack` command away, and none of them
-appears in a log line.
-
-Services and ingresses are worth having. But when one of them hides a failure instead of handling it, the
-connection underneath still has a state, and you can read it.
-
-Next time a connection "just times out", check those three places before you restart anything.
+One last thing for Kubernetes: every pod has its own network namespace, so `ss` on the node doesn't show a
+pod's sockets. Run it inside the pod's namespace instead, for example with
+`nsenter -t <container pid> -n ss -tan` on the node. Everything on this page reads the same there.
 
 
 ## Related on iximiuz Labs
 
-- [How Servers Work: A Hands-On Introduction to TCP Sockets](/tutorials/how-servers-work-tcp-sockets). The companion to this tutorial. It builds a server and shows the accept queue overflowing, the step after the SYN queue we froze here.
+- [How Servers Work: A Hands-On Introduction to TCP Sockets](/tutorials/how-servers-work-tcp-sockets). The companion to this tutorial. It builds a server from the socket calls up.
 - [Write a TCP Echo Server From Scratch](/challenges/write-tcp-echo-server). Put the socket workflow into your own hands.
 
 ## References
 
 - [ss(8) manual page](https://man7.org/linux/man-pages/man8/ss.8.html)
 - [TCP states and the connection lifecycle (RFC 9293)](https://www.rfc-editor.org/rfc/rfc9293)
-- [conntrack-tools documentation](https://conntrack-tools.netfilter.org/)
-- [THE TCP RCE, Hyunwoo Kim](https://v4bel.github.io/linux/2026/12/24/the-tcp-rce.html). The request-socket phase this tutorial observes, as the place a real kernel vulnerability lived.
+- [THE TCP RCE, Hyunwoo Kim](https://v4bel.github.io/linux/2026/12/24/the-tcp-rce.html). A 2026 kernel bug in the `SYN-RECV` request-socket phase.
